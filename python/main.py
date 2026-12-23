@@ -10,6 +10,7 @@ import os
 import smtplib
 import socket
 import time
+from collections import deque
 from email.mime.text import MIMEText
 from pathlib import Path
 
@@ -27,6 +28,10 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger("monitorino")
+
+SMTP_TIMEOUT = 15
+EMAIL_RETRY_MAX_SECONDS = 900
+HEARTBEAT_SECONDS = 3600
 
 
 def load_config():
@@ -95,36 +100,74 @@ def send_email(settings, subject, body):
     msg["From"] = settings.gmail_user
     msg["To"] = ", ".join(settings.gmail_to)
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=SMTP_TIMEOUT) as smtp:
         smtp.login(settings.gmail_user, settings.gmail_app_password)
         smtp.sendmail(settings.gmail_user, settings.gmail_to, msg.as_string())
 
     log.info("Email inviata: %s", subject)
 
 
-def notify_down(settings, name, host):
-    try:
-        send_email(
-            settings,
-            subject=f"[monitorino] {name} NON RAGGIUNGIBILE",
-            body=(
-                f"Il server '{name}' ({host}) non risponde da "
-                f"{settings.failure_threshold} controlli consecutivi."
-            ),
-        )
-    except smtplib.SMTPException as exc:
-        log.error("Invio email di allarme fallito per %s: %s", name, exc)
+# Email in attesa di invio, in ordine cronologico: se l'invio fallisce restano
+# in coda e vengono ritentate ai giri successivi.
+pending_emails = deque(maxlen=50)
+email_failures = 0
+next_email_attempt = 0.0
 
 
-def notify_up(settings, name, host):
-    try:
-        send_email(
-            settings,
-            subject=f"[monitorino] {name} di nuovo raggiungibile",
-            body=f"Il server '{name}' ({host}) e' tornato raggiungibile.",
-        )
-    except smtplib.SMTPException as exc:
-        log.error("Invio email di ripristino fallito per %s: %s", name, exc)
+def queue_email(subject, body):
+    pending_emails.append((subject, body))
+
+
+def flush_emails(settings):
+    global email_failures, next_email_attempt
+
+    if time.monotonic() < next_email_attempt:
+        return
+    while pending_emails:
+        subject, body = pending_emails[0]
+        try:
+            send_email(settings, subject, body)
+        except OSError as exc:  # errori di rete e smtplib.SMTPException
+            # Attesa crescente, per non insistere su Gmail a ogni giro
+            delay = min(
+                settings.check_interval * 2 ** min(email_failures, 10),
+                EMAIL_RETRY_MAX_SECONDS,
+            )
+            email_failures += 1
+            next_email_attempt = time.monotonic() + delay
+            log.error(
+                "Invio email fallito (%s): %s. %d in coda, nuovo tentativo tra %ds",
+                subject, exc, len(pending_emails), delay,
+            )
+            return
+        pending_emails.popleft()
+        email_failures = 0
+
+
+def format_time(timestamp):
+    return time.strftime("%d/%m/%Y alle %H:%M:%S", time.localtime(timestamp))
+
+
+def notify_down(settings, name, host, down_since):
+    queue_email(
+        subject=f"[monitorino] {name} NON RAGGIUNGIBILE",
+        body=(
+            f"Il server '{name}' ({host}) non risponde da "
+            f"{settings.failure_threshold} controlli consecutivi.\n\n"
+            f"Primo controllo fallito: {format_time(down_since)}"
+        ),
+    )
+
+
+def notify_up(name, host, down_since, up_at):
+    queue_email(
+        subject=f"[monitorino] {name} di nuovo raggiungibile",
+        body=(
+            f"Il server '{name}' ({host}) e' tornato raggiungibile.\n\n"
+            f"Primo controllo fallito: {format_time(down_since)}\n"
+            f"Di nuovo raggiungibile: {format_time(up_at)}"
+        ),
+    )
 
 
 def build_summary_body(servers, state):
@@ -133,22 +176,21 @@ def build_summary_body(servers, state):
         name = server["name"]
         host = server["host"]
         port = server.get("port", 80)
-        status = "DOWN" if state[name]["is_down"] else "OK"
+        status = "OK"
+        if state[name]["is_down"]:
+            status = f"DOWN dal {format_time(state[name]['down_since'])}"
         lines.append(f"- {name} ({host}:{port}): {status}")
     return "\n".join(lines)
 
 
-def notify_summary(settings, servers, state):
+def notify_summary(servers, state):
     all_ok = all(not s["is_down"] for s in state.values())
     subject = (
         "[monitorino] Riepilogo: tutti gli host sono OK"
         if all_ok
         else "[monitorino] Riepilogo: alcuni host in allarme"
     )
-    try:
-        send_email(settings, subject=subject, body=build_summary_body(servers, state))
-    except smtplib.SMTPException as exc:
-        log.error("Invio email di riepilogo fallito: %s", exc)
+    queue_email(subject=subject, body=build_summary_body(servers, state))
 
 
 servers = load_config()
@@ -159,13 +201,14 @@ log.info(
     len(servers), settings.check_interval, settings.failure_threshold,
 )
 
-state = {s["name"]: {"failures": 0, "is_down": False} for s in servers}
+state = {s["name"]: {"failures": 0, "is_down": False, "down_since": None} for s in servers}
 monitor_status = "ok"
 previous_monitor_status = "ok"
 last_summary_date = {}
 last_alarm_tone_date = {}
 ok_count = len(servers)
 ko_count = 0
+last_heartbeat = None
 
 
 def get_monitor_status():
@@ -197,6 +240,7 @@ def check_buzzer_status():
 
 def check_loop():
     global monitor_status, previous_monitor_status, ok_count, ko_count
+    global last_heartbeat
 
     if not buzzer_checked:
         check_buzzer_status()
@@ -210,10 +254,13 @@ def check_loop():
         if up:
             if st["is_down"]:
                 log.info("%s (%s) e' tornato su", name, host)
-                notify_up(settings, name, host)
+                notify_up(name, host, st["down_since"], time.time())
             st["failures"] = 0
             st["is_down"] = False
+            st["down_since"] = None
         else:
+            if st["failures"] == 0:
+                st["down_since"] = time.time()
             st["failures"] += 1
             log.warning(
                 "%s (%s) non risponde (%d/%d)",
@@ -221,7 +268,7 @@ def check_loop():
             )
             if st["failures"] >= settings.failure_threshold and not st["is_down"]:
                 st["is_down"] = True
-                notify_down(settings, name, host)
+                notify_down(settings, name, host, st["down_since"])
 
     monitor_status = "alarm" if any(s["is_down"] for s in state.values()) else "ok"
     ko_count = sum(1 for s in state.values() if s["is_down"])
@@ -237,11 +284,17 @@ def check_loop():
     if now.tm_hour in settings.summary_hours:
         today = (now.tm_year, now.tm_yday)
         if last_summary_date.get(now.tm_hour) != today:
-            notify_summary(settings, servers, state)
+            notify_summary(servers, state)
             last_summary_date[now.tm_hour] = today
         if monitor_status == "alarm" and last_alarm_tone_date.get(now.tm_hour) != today:
             Bridge.notify("play_alarm_tone")
             last_alarm_tone_date[now.tm_hour] = today
+
+    flush_emails(settings)
+
+    if last_heartbeat is None or time.monotonic() - last_heartbeat >= HEARTBEAT_SECONDS:
+        log.info("Stato: %d server OK, %d KO", ok_count, ko_count)
+        last_heartbeat = time.monotonic()
 
     time.sleep(settings.check_interval)
 
