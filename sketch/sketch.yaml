@@ -5,7 +5,6 @@ profiles:
       - platform: arduino:zephyr
     libraries:
       - Arduino_Modulino (0.7.0)
-      - dependency: Arduino_RPClite (0.2.0)
       - dependency: ArduinoGraphics (1.1.4)
       - dependency: Arduino_HS300x (1.0.0)
       - dependency: Arduino_LPS22HB (1.0.2)
